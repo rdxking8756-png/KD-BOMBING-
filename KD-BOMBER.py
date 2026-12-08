@@ -17,17 +17,52 @@ BOT_TOKEN = "8854092577:AAH0ZL7mcEhptZsPSyRi_MG1i9ZZvdYz13I"  # <--- CHANGE THIS
 API_ID = "26894140"
 API_HASH = "b82093cb8409664acde1306ea22991aa"
 ADMIN_IDS = [8485798078, 8485798078]
-CHANNEL_ID = "@RDXUPDATED"
+CHANNEL_ID = "@RDXUPDATED"          # public channel username (force-join default)
+PRIVATE_CHANNEL_LINK = ""           # e.g. "https://t.me/+AbCdEfGhIjK"  (invite link for private channel)
 OWNER_USERNAME = "@itzrdxking"
 BRAND_NAME = "⧉ RDX • KING • O N • F I R E ⧉"
 DEV_NAME = "@itzrdxking"
 
-# Database setup
 DB_NAME = "bomber_bot.db"
+
+# ==================== BOT SETTINGS (DB-backed) ====================
+DEFAULT_SETTINGS = {
+    "force_join_enabled": "1",       # 1 = force join on, 0 = off
+    "force_join_channel": CHANNEL_ID,  # @username for public, or private invite link
+    "force_join_is_private": "0",    # 1 = private (uses invite link), 0 = public (@username)
+    "maintenance_mode": "0",         # 1 = under maintenance
+    "maintenance_msg": "🛠 Bot is under maintenance. Please try again later.",
+}
+
+
+def get_setting(key: str, default: str = "") -> str:
+    with _connect() as conn:
+        cur = conn.cursor()
+        cur.execute('SELECT value FROM settings WHERE key = ?', (key,))
+        row = cur.fetchone()
+        return row[0] if row else DEFAULT_SETTINGS.get(key, default)
+
+
+def set_setting(key: str, value: str):
+    with _connect() as conn:
+        cur = conn.cursor()
+        cur.execute('''
+            INSERT INTO settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        ''', (key, value))
+        conn.commit()
+
+
+def is_maintenance() -> bool:
+    return get_setting("maintenance_mode", "0") == "1"
+
+
+def is_force_join() -> bool:
+    return get_setting("force_join_enabled", "1") == "1"
+
 
 # ==================== DATABASE ====================
 def _connect():
-    """Open a SQLite connection with WAL + busy_timeout so threads don't fight."""
     conn = sqlite3.connect(DB_NAME, timeout=10)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
@@ -76,6 +111,16 @@ def init_db():
                 FOREIGN KEY (referred_id) REFERENCES users (user_id)
             )
         ''')
+        # settings table
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        ''')
+        # seed defaults
+        for k, v in DEFAULT_SETTINGS.items():
+            cur.execute('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)', (k, v))
         conn.commit()
 
 
@@ -160,7 +205,6 @@ def add_referral(referrer_id: int, referred_id: int):
 
 
 def claim_referral_credit(referrer_id: int, referred_id: int) -> bool:
-    """Atomically claim a referral. Returns True only if this call actually credited."""
     with _connect() as conn:
         cur = conn.cursor()
         cur.execute('''
@@ -453,7 +497,7 @@ class SMSBomber:
         end_bomb(bomb_id)
 
 
-# ==================== HEALTH SERVER (fixes Render port scan) ====================
+# ==================== HEALTH SERVER ====================
 def start_health_server():
     port = int(os.environ.get("PORT", 10000))
 
@@ -484,13 +528,41 @@ active_sessions = {}
 bomb_modes = {}
 
 
+def get_join_channel_target():
+    """Returns (chat_identifier, is_private, display_string)."""
+    ch = get_setting("force_join_channel", CHANNEL_ID)
+    is_private = get_setting("force_join_is_private", "0") == "1"
+    return ch, is_private, ch
+
+
 def check_channel_membership(user_id: int) -> bool:
+    """Check membership. Returns True if user is in channel OR force-join is disabled."""
+    if not is_force_join():
+        return True
+
+    ch, is_private, _ = get_join_channel_target()
     try:
-        member = bot.get_chat_member(CHANNEL_ID, user_id)
+        # For private channels, we need the numeric chat id or invite link;
+        # get_chat_member works with invite link only if bot is in the channel.
+        # Simplest: use the channel identifier as-is (works for @username and -100... ids).
+        member = bot.get_chat_member(ch, user_id)
         return member.status in ('member', 'administrator', 'creator')
     except Exception as e:
-        print(f"membership check failed for {user_id}: {e}")
+        print(f"membership check failed for {user_id} on {ch}: {e}")
         return False
+
+
+def build_join_keyboard():
+    ch, is_private, _ = get_join_channel_target()
+    kb = InlineKeyboardMarkup(row_width=1)
+    if is_private:
+        # ch is a full invite link e.g. https://t.me/+xxxx
+        kb.add(InlineKeyboardButton("📢 Join Private Channel", url=ch, style="primary"))
+    else:
+        # ch is @username
+        kb.add(InlineKeyboardButton("📢 Join Channel", url=f"https://t.me/{ch.lstrip('@')}", style="primary"))
+    kb.add(InlineKeyboardButton("✅ I've Joined", callback_data="check_membership", style="success"))
+    return kb
 
 
 def format_time(seconds: int) -> str:
@@ -537,6 +609,47 @@ def get_referral_link(user_id: int) -> str:
     return f"https://t.me/{bot_username}?start=ref{user_id}"
 
 
+# ==================== MAINTENANCE / JOIN GATE ====================
+def gate_check(message_or_call, user_id: int) -> bool:
+    """
+    Returns True if user can proceed.
+    Handles maintenance mode + force join.
+    Sends appropriate message and returns False if blocked.
+    """
+    # Maintenance (admins bypass)
+    if is_maintenance() and user_id not in ADMIN_IDS:
+        msg = get_setting("maintenance_msg", DEFAULT_SETTINGS["maintenance_msg"])
+        try:
+            if hasattr(message_or_call, "message"):
+                bot.send_message(message_or_call.message.chat.id, msg)
+            else:
+                bot.send_message(message_or_call.chat.id, msg)
+        except Exception:
+            pass
+        return False
+
+    # Force join
+    if is_force_join() and user_id not in ADMIN_IDS and not check_channel_membership(user_id):
+        text = (
+            f"👋 Welcome to {BRAND_NAME}!\n\n"
+            f"📢 To use this bot, please join our channel first.\n\n"
+            f"After joining, click 'I've Joined' button below.\n\n"
+            f"👨‍💻 Developer: {DEV_NAME}"
+        )
+        kb = build_join_keyboard()
+        try:
+            if hasattr(message_or_call, "message"):
+                bot.send_message(message_or_call.message.chat.id, text, reply_markup=kb)
+            else:
+                bot.send_message(message_or_call.chat.id, text, reply_markup=kb)
+        except Exception:
+            pass
+        return False
+
+    return True
+
+
+# ==================== /start ====================
 @bot.message_handler(commands=['start'])
 def handle_start(message):
     user_id = message.from_user.id
@@ -555,46 +668,41 @@ def handle_start(message):
 
     create_user(user_id, username, first_name, last_name, referred_by)
 
-    if not check_channel_membership(user_id):
-        keyboard = InlineKeyboardMarkup()
-        keyboard.add(InlineKeyboardButton("✅ Join Channel",
-                                         url=f"https://t.me/{CHANNEL_ID[1:]}"))
-        keyboard.add(InlineKeyboardButton("✅ I've Joined", callback_data="check_membership"))
-        bot.send_message(
-            message.chat.id,
-            f"👋 Welcome *{first_name}* to {BRAND_NAME}!\n\n"
-            f"📢 To use this bot, please join our channel first:\n"
-            f"`{CHANNEL_ID}`\n\n"
-            f"After joining, click 'I've Joined' button below.\n\n"
-            f"👨‍💻 Developer: {DEV_NAME}",
-            parse_mode='Markdown', reply_markup=keyboard,
-        )
-        for admin_id in ADMIN_IDS:
-            try:
-                bot.send_message(
-                    admin_id,
-                    f"🆕 New user started bot:\n"
-                    f"👤 Name: {first_name} {last_name}\n"
-                    f"📱 Username: @{username}\n"
-                    f"🆔 ID: `{user_id}`\n"
-                    f"⏰ Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-                )
-            except Exception:
-                pass
-    else:
-        approve_user(user_id)
-        show_main_menu(message)
+    # Gate: maintenance OR force join
+    if not gate_check(message, user_id):
+        # still notify admin about new user (only if not maintenance)
+        if not is_maintenance():
+            for admin_id in ADMIN_IDS:
+                try:
+                    bot.send_message(
+                        admin_id,
+                        f"🆕 New user started bot:\n"
+                        f"👤 Name: {first_name} {last_name}\n"
+                        f"📱 Username: @{username}\n"
+                        f"🆔 ID: `{user_id}`\n"
+                        f"⏰ Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+                    )
+                except Exception:
+                    pass
+        return
+
+    approve_user(user_id)
+    show_main_menu(message)
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "check_membership")
 def handle_membership_check(call):
     user_id = call.from_user.id
-    if check_channel_membership(user_id):
-        approve_user(user_id)
-        bot.answer_callback_query(call.id, "✅ Verified! Welcome!")
-        show_main_menu(call.message)
-    else:
+    if is_force_join() and not check_channel_membership(user_id):
         bot.answer_callback_query(call.id, "❌ Please join the channel first!")
+        return
+    approve_user(user_id)
+    bot.answer_callback_query(call.id, "✅ Verified! Welcome!")
+    try:
+        bot.delete_message(call.message.chat.id, call.message.message_id)
+    except Exception:
+        pass
+    show_main_menu(call.message)
 
 
 def show_main_menu(message):
@@ -606,22 +714,31 @@ def show_main_menu(message):
 
     keyboard = InlineKeyboardMarkup(row_width=2)
     keyboard.add(
-        InlineKeyboardButton("💣 Start Bombing", callback_data="start_bombing"),
-        InlineKeyboardButton("🛑 Stop Bombing", callback_data="stop_bombing"),
+        InlineKeyboardButton("💣 Start Bombing", callback_data="start_bombing", style="danger"),
+        InlineKeyboardButton("🛑 Stop Bombing", callback_data="stop_bombing", style="danger"),
     )
     keyboard.add(
-        InlineKeyboardButton("📊 Profile", callback_data="profile"),
-        InlineKeyboardButton("📈 Referral", callback_data="referral"),
+        InlineKeyboardButton("📊 Profile", callback_data="profile", style="primary"),
+        InlineKeyboardButton("📈 Referral", callback_data="referral", style="primary"),
     )
     keyboard.add(
-        InlineKeyboardButton("🆘 Help", callback_data="help"),
-        InlineKeyboardButton("📞 Contact Admin", callback_data="contact_admin"),
+        InlineKeyboardButton("🆘 Help", callback_data="help", style="success"),
+        InlineKeyboardButton("📞 Contact Admin", callback_data="contact_admin", style="success"),
     )
-    keyboard.add(InlineKeyboardButton("🏆 Leaderboard", callback_data="leaderboard"))
+    keyboard.add(InlineKeyboardButton("🏆 Leaderboard", callback_data="leaderboard", style="success"))
     if user_id in ADMIN_IDS:
-        keyboard.add(InlineKeyboardButton("👑 Admin Panel", callback_data="admin_panel"))
+        keyboard.add(InlineKeyboardButton("👑 Admin Panel", callback_data="admin_panel", style="danger"))
 
     active_count = sum(1 for s in active_sessions.values() if s.get('is_active'))
+
+    gate_status = ""
+    if user_id in ADMIN_IDS:
+        gate_status = (
+            f"\n🛠 *Admin Quick Status:*\n"
+            f"• Force Join: {'🟢 ON' if is_force_join() else '🔴 OFF'}\n"
+            f"• Maintenance: {'🟢 ON' if is_maintenance() else '🔴 OFF'}\n"
+        )
+
     bot.send_message(
         message.chat.id,
         f"🔥 {BRAND_NAME} 🚀\n\n"
@@ -633,7 +750,8 @@ def show_main_menu(message):
         f"• Multi-mode: SMS, WhatsApp, Voice\n"
         f"• 2 hours duration\n"
         f"• Real-time tracking\n"
-        f"• Active bombs: {active_count}\n\n"
+        f"• Active bombs: {active_count}\n"
+        f"{gate_status}\n"
         f"*Available Commands:*\n"
         f"• /start - Restart bot\n"
         f"• /profile - Your stats\n"
@@ -645,9 +763,14 @@ def show_main_menu(message):
     )
 
 
+# ==================== BOMBING HANDLERS ====================
 @bot.callback_query_handler(func=lambda call: call.data == "start_bombing")
 def handle_start_bombing(call):
     user_id = call.from_user.id
+    if not gate_check(call, user_id):
+        bot.answer_callback_query(call.id, "❌ Blocked.")
+        return
+
     user = get_user(user_id)
     if not user:
         bot.answer_callback_query(call.id, "❌ User not found!")
@@ -658,12 +781,12 @@ def handle_start_bombing(call):
 
     keyboard = InlineKeyboardMarkup(row_width=2)
     keyboard.add(
-        InlineKeyboardButton("💥 All Out", callback_data="mode_all"),
-        InlineKeyboardButton("📱 SMS Only", callback_data="mode_sms"),
-        InlineKeyboardButton("💬 WhatsApp Only", callback_data="mode_whatsapp"),
-        InlineKeyboardButton("📞 Voice Only", callback_data="mode_voice"),
+        InlineKeyboardButton("💥 All Out", callback_data="mode_all", style="danger"),
+        InlineKeyboardButton("📱 SMS Only", callback_data="mode_sms", style="primary"),
+        InlineKeyboardButton("💬 WhatsApp Only", callback_data="mode_whatsapp", style="primary"),
+        InlineKeyboardButton("📞 Voice Only", callback_data="mode_voice", style="primary"),
     )
-    keyboard.add(InlineKeyboardButton("❌ Cancel", callback_data="cancel_bombing"))
+    keyboard.add(InlineKeyboardButton("❌ Cancel", callback_data="cancel_bombing", style="danger"))
     bot.send_message(
         call.message.chat.id,
         f"⚙️ *Select Bombing Mode* — {BRAND_NAME}\n\n"
@@ -680,6 +803,10 @@ def handle_start_bombing(call):
 @bot.callback_query_handler(func=lambda call: call.data.startswith("mode_"))
 def handle_mode_selection(call):
     user_id = call.from_user.id
+    if not gate_check(call, user_id):
+        bot.answer_callback_query(call.id, "❌ Blocked.")
+        return
+
     mode = call.data.split("_")[1]
     bomb_modes[user_id] = mode
     msg = bot.send_message(
@@ -706,6 +833,11 @@ def process_target_number(message):
     if message.text == '/cancel':
         bot.send_message(message.chat.id, "❌ Bombing cancelled.")
         return
+
+    user_id = message.from_user.id
+    if not gate_check(message, user_id):
+        return
+
     phone = message.text.strip()
     if not phone.isdigit() or len(phone) != 10:
         bot.send_message(
@@ -717,14 +849,13 @@ def process_target_number(message):
         bot.register_next_step_handler(message, process_target_number)
         return
 
-    user_id = message.from_user.id
     user = get_user(user_id)
     update_user_credits(user_id, -1)
     mode = bomb_modes.get(user_id, 'all')
     start_bombing(user_id, phone, message.chat.id, mode)
 
     keyboard = InlineKeyboardMarkup()
-    keyboard.add(InlineKeyboardButton("🛑 STOP BOMBING", callback_data=f"stop_{user_id}"))
+    keyboard.add(InlineKeyboardButton("🛑 STOP BOMBING", callback_data=f"stop_{user_id}", style="danger"))
     bot.send_message(
         message.chat.id,
         f"💥 *DESTRUCTION STARTED!*\n\n"
@@ -893,9 +1024,13 @@ def handle_stop_bombing(call):
         bot.answer_callback_query(call.id, "❌ Error stopping bombing!")
 
 
+# ==================== PROFILE / REFER / LEADERBOARD / HELP ====================
 @bot.callback_query_handler(func=lambda call: call.data == "profile")
 def handle_profile(call):
     user_id = call.from_user.id
+    if not gate_check(call, user_id):
+        bot.answer_callback_query(call.id, "❌ Blocked.")
+        return
     stats = get_user_stats(user_id)
     if not stats:
         bot.answer_callback_query(call.id, "❌ User not found!")
@@ -927,11 +1062,15 @@ def handle_profile(call):
 @bot.callback_query_handler(func=lambda call: call.data == "referral")
 def handle_referral(call):
     user_id = call.from_user.id
+    if not gate_check(call, user_id):
+        bot.answer_callback_query(call.id, "❌ Blocked.")
+        return
     ref_link = get_referral_link(user_id)
     keyboard = InlineKeyboardMarkup()
     keyboard.add(InlineKeyboardButton("📤 Share Link",
-                                     url=f"https://t.me/share/url?url={ref_link}&text=Join%20this%20awesome%20bot!"))
-    keyboard.add(InlineKeyboardButton("◀️ Back", callback_data="back_to_menu"))
+                                     url=f"https://t.me/share/url?url={ref_link}&text=Join%20this%20awesome%20bot!",
+                                     style="primary"))
+    keyboard.add(InlineKeyboardButton("◀️ Back", callback_data="back_to_menu", style="success"))
     bot.send_message(
         call.message.chat.id,
         f"📈 *REFERRAL SYSTEM*\n\n"
@@ -954,6 +1093,10 @@ def handle_referral(call):
 
 @bot.callback_query_handler(func=lambda call: call.data == "leaderboard")
 def handle_leaderboard(call):
+    user_id = call.from_user.id
+    if not gate_check(call, user_id):
+        bot.answer_callback_query(call.id, "❌ Blocked.")
+        return
     with _connect() as conn:
         cur = conn.cursor()
         cur.execute('''
@@ -984,6 +1127,10 @@ def handle_leaderboard(call):
 
 @bot.callback_query_handler(func=lambda call: call.data == "help")
 def handle_help(call):
+    user_id = call.from_user.id
+    if not gate_check(call, user_id):
+        bot.answer_callback_query(call.id, "❌ Blocked.")
+        return
     bot.send_message(
         call.message.chat.id,
         f"🆘 *HELP & GUIDE* — {BRAND_NAME}\n\n"
@@ -1025,6 +1172,10 @@ def handle_help(call):
 
 @bot.callback_query_handler(func=lambda call: call.data == "contact_admin")
 def handle_contact_admin(call):
+    user_id = call.from_user.id
+    if not gate_check(call, user_id):
+        bot.answer_callback_query(call.id, "❌ Blocked.")
+        return
     bot.send_message(
         call.message.chat.id,
         f"📞 *CONTACT ADMIN*\n\n"
@@ -1044,6 +1195,7 @@ def handle_contact_admin(call):
     bot.answer_callback_query(call.id)
 
 
+# ==================== ADMIN PANEL ====================
 @bot.callback_query_handler(func=lambda call: call.data == "admin_panel")
 def handle_admin_panel(call):
     if call.from_user.id not in ADMIN_IDS:
@@ -1051,28 +1203,205 @@ def handle_admin_panel(call):
         return
     keyboard = InlineKeyboardMarkup(row_width=2)
     keyboard.add(
-        InlineKeyboardButton("📊 Stats", callback_data="admin_stats"),
-        InlineKeyboardButton("📢 Broadcast", callback_data="admin_broadcast"),
+        InlineKeyboardButton("📊 Stats", callback_data="admin_stats", style="primary"),
+        InlineKeyboardButton("📢 Broadcast", callback_data="admin_broadcast", style="primary"),
     )
     keyboard.add(
-        InlineKeyboardButton("➕ Add Credits", callback_data="admin_add_credits"),
-        InlineKeyboardButton("➖ Remove Credits", callback_data="admin_remove_credits"),
+        InlineKeyboardButton("➕ Add Credits", callback_data="admin_add_credits", style="success"),
+        InlineKeyboardButton("➖ Remove Credits", callback_data="admin_remove_credits", style="danger"),
     )
     keyboard.add(
-        InlineKeyboardButton("👥 Users", callback_data="admin_users"),
-        InlineKeyboardButton("📈 Referrals", callback_data="admin_referrals"),
+        InlineKeyboardButton("👥 Users", callback_data="admin_users", style="primary"),
+        InlineKeyboardButton("📈 Referrals", callback_data="admin_referrals", style="primary"),
     )
-    keyboard.add(InlineKeyboardButton("◀️ Back", callback_data="back_to_menu"))
+    # NEW: force-join + maintenance controls
+    keyboard.add(InlineKeyboardButton("🚪 Force Join Settings", callback_data="admin_force_join", style="success"))
+    keyboard.add(InlineKeyboardButton("🛠 Maintenance Mode", callback_data="admin_maintenance", style="danger"))
+    keyboard.add(InlineKeyboardButton("◀️ Back", callback_data="back_to_menu", style="primary"))
+
+    status = (
+        f"🚪 Force Join: {'🟢 ON' if is_force_join() else '🔴 OFF'}\n"
+        f"🛠 Maintenance: {'🟢 ON' if is_maintenance() else '🔴 OFF'}"
+    )
     bot.send_message(
         call.message.chat.id,
-        f"👑 *ADMIN PANEL* — {BRAND_NAME}\n\nSelect an option below:",
+        f"👑 *ADMIN PANEL* — {BRAND_NAME}\n\n{status}\n\nSelect an option below:",
         parse_mode='Markdown', reply_markup=keyboard,
     )
     bot.answer_callback_query(call.id)
 
 
+# ---------- Force Join Settings ----------
+@bot.callback_query_handler(func=lambda call: call.data == "admin_force_join")
+def handle_admin_force_join(call):
+    if call.from_user.id not in ADMIN_IDS:
+        bot.answer_callback_query(call.id, "❌ Access denied!")
+        return
+    enabled = is_force_join()
+    ch, is_private, display = get_join_channel_target()
+    ch_display = display if is_private else f"@{ch.lstrip('@')}"
+    mode_label = "🔒 Private" if is_private else "🌐 Public"
+
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton(
+        f"{'🟢' if enabled else '🔴'} Force Join: {'ON' if enabled else 'OFF'} (tap to toggle)",
+        callback_data="admin_fj_toggle", style="primary"))
+    kb.add(InlineKeyboardButton("🌐 Set Public Channel", callback_data="admin_fj_set_public", style="primary"))
+    kb.add(InlineKeyboardButton("🔒 Set Private Channel", callback_data="admin_fj_set_private", style="primary"))
+    kb.add(InlineKeyboardButton("◀️ Back", callback_data="admin_panel", style="success"))
+
+    bot.send_message(
+        call.message.chat.id,
+        f"🚪 *FORCE JOIN SETTINGS*\n\n"
+        f"Status: *{'🟢 ON' if enabled else '🔴 OFF'}*\n"
+        f"Mode: *{mode_label}*\n"
+        f"Channel: `{ch_display}`\n\n"
+        f"• *Public* — set `@username` (bot must be admin in channel)\n"
+        f"• *Private* — set invite link `https://t.me/+xxxx` (bot must be admin in channel)\n\n"
+        f"⚠️ Bot must be admin in the channel for membership check to work.",
+        parse_mode='Markdown', reply_markup=kb,
+    )
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_fj_toggle")
+def handle_admin_fj_toggle(call):
+    if call.from_user.id not in ADMIN_IDS:
+        bot.answer_callback_query(call.id, "❌ Access denied!")
+        return
+    new_val = "0" if is_force_join() else "1"
+    set_setting("force_join_enabled", new_val)
+    bot.answer_callback_query(call.id, f"✅ Force Join {'ON' if new_val == '1' else 'OFF'}")
+    handle_admin_force_join(call)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_fj_set_public")
+def handle_admin_fj_set_public(call):
+    if call.from_user.id not in ADMIN_IDS:
+        bot.answer_callback_query(call.id, "❌ Access denied!")
+        return
+    msg = bot.send_message(
+        call.message.chat.id,
+        "🌐 Send the *public* channel username (with @), e.g. `@MyChannel`.\nType /cancel to abort.",
+        parse_mode='Markdown',
+    )
+    bot.register_next_step_handler(msg, process_fj_set_public)
+    bot.answer_callback_query(call.id)
+
+
+def process_fj_set_public(message):
+    if message.text == '/cancel':
+        bot.send_message(message.chat.id, "❌ Cancelled.")
+        return
+    val = message.text.strip()
+    if not val.startswith('@'):
+        val = '@' + val
+    set_setting("force_join_channel", val)
+    set_setting("force_join_is_private", "0")
+    # verify bot is admin
+    try:
+        bot.get_chat_member(val, bot.get_me().id)
+        note = "✅ Bot is admin in channel."
+    except Exception as e:
+        note = f"⚠️ Bot may not be admin: {e}"
+    bot.send_message(message.chat.id, f"✅ Public channel set to `{val}`\n{note}", parse_mode='Markdown')
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_fj_set_private")
+def handle_admin_fj_set_private(call):
+    if call.from_user.id not in ADMIN_IDS:
+        bot.answer_callback_query(call.id, "❌ Access denied!")
+        return
+    msg = bot.send_message(
+        call.message.chat.id,
+        "🔒 Send the *private* channel invite link, e.g. `https://t.me/+AbCdEfGhIjK`.\n"
+        "Make sure the bot is a member/admin of that private channel.\nType /cancel to abort.",
+        parse_mode='Markdown',
+    )
+    bot.register_next_step_handler(msg, process_fj_set_private)
+    bot.answer_callback_query(call.id)
+
+
+def process_fj_set_private(message):
+    if message.text == '/cancel':
+        bot.send_message(message.chat.id, "❌ Cancelled.")
+        return
+    val = message.text.strip()
+    if not val.startswith('https://t.me/'):
+        bot.send_message(message.chat.id, "❌ Invalid link. Must start with `https://t.me/`.", parse_mode='Markdown')
+        return
+    set_setting("force_join_channel", val)
+    set_setting("force_join_is_private", "1")
+    note = "⚠️ Note: For private channels, `get_chat_member` may fail unless bot is admin.\n"
+    note += "Tip: get the numeric channel ID and set it as the channel identifier if invite-link check fails."
+    bot.send_message(message.chat.id, f"✅ Private invite link set.\n{note}", parse_mode='Markdown')
+
+
+# ---------- Maintenance Mode ----------
+@bot.callback_query_handler(func=lambda call: call.data == "admin_maintenance")
+def handle_admin_maintenance(call):
+    if call.from_user.id not in ADMIN_IDS:
+        bot.answer_callback_query(call.id, "❌ Access denied!")
+        return
+    enabled = is_maintenance()
+    cur_msg = get_setting("maintenance_msg", DEFAULT_SETTINGS["maintenance_msg"])
+
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton(
+        f"{'🟢' if enabled else '🔴'} Maintenance: {'ON' if enabled else 'OFF'} (tap to toggle)",
+        callback_data="admin_maint_toggle", style="danger"))
+    kb.add(InlineKeyboardButton("✏️ Edit Maintenance Message", callback_data="admin_maint_edit", style="primary"))
+    kb.add(InlineKeyboardButton("◀️ Back", callback_data="admin_panel", style="success"))
+
+    bot.send_message(
+        call.message.chat.id,
+        f"🛠 *MAINTENANCE MODE*\n\n"
+        f"Status: *{'🟢 ON' if enabled else '🔴 OFF'}*\n\n"
+        f"*Current message:*\n`{cur_msg}`\n\n"
+        f"When ON, non-admin users will see only this message.",
+        parse_mode='Markdown', reply_markup=kb,
+    )
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_maint_toggle")
+def handle_admin_maint_toggle(call):
+    if call.from_user.id not in ADMIN_IDS:
+        bot.answer_callback_query(call.id, "❌ Access denied!")
+        return
+    new_val = "0" if is_maintenance() else "1"
+    set_setting("maintenance_mode", new_val)
+    bot.answer_callback_query(call.id, f"✅ Maintenance {'ON' if new_val == '1' else 'OFF'}")
+    handle_admin_maintenance(call)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_maint_edit")
+def handle_admin_maint_edit(call):
+    if call.from_user.id not in ADMIN_IDS:
+        bot.answer_callback_query(call.id, "❌ Access denied!")
+        return
+    msg = bot.send_message(
+        call.message.chat.id,
+        "✏️ Send the new maintenance message.\nType /cancel to abort.",
+    )
+    bot.register_next_step_handler(msg, process_maint_edit)
+    bot.answer_callback_query(call.id)
+
+
+def process_maint_edit(message):
+    if message.text == '/cancel':
+        bot.send_message(message.chat.id, "❌ Cancelled.")
+        return
+    set_setting("maintenance_msg", message.text)
+    bot.send_message(message.chat.id, "✅ Maintenance message updated.")
+
+
+# ---------- Existing admin handlers (stats/broadcast/credits/users/referrals) ----------
 @bot.callback_query_handler(func=lambda call: call.data == "admin_stats")
 def handle_admin_stats(call):
+    if call.from_user.id not in ADMIN_IDS:
+        bot.answer_callback_query(call.id, "❌ Access denied!")
+        return
     with _connect() as conn:
         cur = conn.cursor()
         cur.execute('SELECT COUNT(*) FROM users'); total_users = cur.fetchone()[0]
@@ -1093,8 +1422,10 @@ def handle_admin_stats(call):
         f"📱 SMS APIs: {len(SMS_APIS)}\n"
         f"💬 WhatsApp APIs: {len(WHATSAPP_APIS)}\n"
         f"📞 Voice APIs: {len(VOICE_APIS)}\n"
+        f"🚪 Force Join: {'🟢 ON' if is_force_join() else '🔴 OFF'}\n"
+        f"🛠 Maintenance: {'🟢 ON' if is_maintenance() else '🔴 OFF'}\n"
         f"🤖 Bot: @{bot.get_me().username}\n"
-        f"📢 Channel: `{CHANNEL_ID}`\n"
+        f"📢 Channel: `{get_setting('force_join_channel', CHANNEL_ID)}`\n"
         f"👨‍💻 Developer: {DEV_NAME}",
         parse_mode='Markdown',
     )
@@ -1265,10 +1596,13 @@ def command_profile(message):
 @bot.message_handler(commands=['refer'])
 def command_refer(message):
     user_id = message.from_user.id
+    if not gate_check(message, user_id):
+        return
     ref_link = get_referral_link(user_id)
     keyboard = InlineKeyboardMarkup()
     keyboard.add(InlineKeyboardButton("📤 Share Link",
-                                     url=f"https://t.me/share/url?url={ref_link}&text=Join%20this%20awesome%20bot!"))
+                                     url=f"https://t.me/share/url?url={ref_link}&text=Join%20this%20awesome%20bot!",
+                                     style="primary"))
     bot.send_message(
         message.chat.id,
         f"📈 *YOUR REFERRAL LINK*\n\n🔗 `{ref_link}`\n\n"
@@ -1281,7 +1615,10 @@ def command_refer(message):
 
 @bot.message_handler(commands=['credits'])
 def command_credits(message):
-    user = get_user(message.from_user.id)
+    user_id = message.from_user.id
+    if not gate_check(message, user_id):
+        return
+    user = get_user(user_id)
     if user:
         bot.send_message(
             message.chat.id,
@@ -1351,7 +1688,7 @@ def print_banner():
 ╚══════════════════════════════════════════════════════════╝
     """
     print(banner)
-    print("⚡ Python Bomber Bot v2.1 (patched)")
+    print("⚡ Python Bomber Bot v2.2 (force-join + maintenance + button colours)")
     print(f"📊 Total APIs loaded: {total_apis}")
     print(f"📱 SMS APIs: {len(SMS_APIS)}")
     print(f"📞 Voice APIs: {len(VOICE_APIS)}")
@@ -1368,7 +1705,6 @@ if __name__ == "__main__":
         create_user(admin_id, "admin", "Admin")
         update_user_credits(admin_id, 9997)
 
-    # Render free-tier fix: bind a port so the scanner is happy
     start_health_server()
 
     threading.Thread(target=check_referral_credits, daemon=True).start()
@@ -1380,7 +1716,9 @@ if __name__ == "__main__":
         print(f"❌ get_me failed — check BOT_TOKEN: {e}")
         raise
     print(f"👑 Admin IDs: {ADMIN_IDS}")
-    print(f"📢 Channel: {CHANNEL_ID}")
+    print(f"📢 Force Join Channel: {get_setting('force_join_channel', CHANNEL_ID)}")
+    print(f"🚪 Force Join: {'ON' if is_force_join() else 'OFF'}")
+    print(f"🛠 Maintenance: {'ON' if is_maintenance() else 'OFF'}")
     print("=" * 60)
 
     while True:
